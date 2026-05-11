@@ -16,7 +16,7 @@ interface Props {
 }
 
 const PhotoCard = memo(function PhotoCard({
-  photo, size, isSelected, isActive, onClick, onDoubleClick,
+  photo, size, isSelected, isActive, onClick, onDoubleClick, onRating,
 }: Props) {
   const labelColor = photo.colorLabel !== 'none' ? COLOR_LABEL_COLORS[photo.colorLabel] : null;
   const isGradientDemo = photo.thumbnail?.startsWith('linear-gradient');
@@ -110,9 +110,7 @@ const PhotoCard = memo(function PhotoCard({
           <span className="truncate text-pm-muted" style={{ maxWidth: size - 30 }}>
             {photo.filename}
           </span>
-          {photo.rating > 0 && (
-            <RatingStars rating={photo.rating} size={9} readonly />
-          )}
+          <RatingStars rating={photo.rating} size={9} onChange={onRating} />
         </div>
       </div>
     </div>

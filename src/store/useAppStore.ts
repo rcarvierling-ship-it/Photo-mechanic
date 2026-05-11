@@ -30,8 +30,8 @@ interface AppState {
   selectAll: () => void;
   deselectAll: () => void;
   toggleSelection: (id: string) => void;
-  get selectedPhotos(): Photo[];
-  get focusedPhoto(): Photo | null;
+  selectedPhotos: () => Photo[];
+  focusedPhoto: () => Photo | null;
 
   // View
   activePhotoId: string | null;
@@ -216,11 +216,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     else next.add(id);
     set({ selectedIds: next });
   },
-  get selectedPhotos() {
+  selectedPhotos: () => {
     const { photos, selectedIds } = get();
     return photos.filter((p) => selectedIds.has(p.id));
   },
-  get focusedPhoto() {
+  focusedPhoto: () => {
     const { photos, activePhotoId } = get();
     return photos.find((p) => p.id === activePhotoId) ?? null;
   },

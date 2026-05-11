@@ -15,7 +15,7 @@ export default function Slideshow() {
   const [fadeKey, setFadeKey] = useState(0);
 
   const filtered = store.getFilteredPhotos();
-  const photo = store.focusedPhoto;
+  const photo = store.focusedPhoto();
   const idx = filtered.findIndex((p) => p.id === photo?.id);
 
   useEffect(() => {
@@ -36,14 +36,14 @@ export default function Slideshow() {
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') exit();
+      if (e.key === 'Escape') store.setViewMode('browser');
       if (e.key === ' ') { e.preventDefault(); setPlaying((p) => !p); }
       if (e.key === 'ArrowLeft') store.navigatePhoto('prev');
       if (e.key === 'ArrowRight') store.navigatePhoto('next');
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, []);
+  }, [store]);
 
   const isGrad = photo?.thumbnail?.startsWith('linear-gradient');
 

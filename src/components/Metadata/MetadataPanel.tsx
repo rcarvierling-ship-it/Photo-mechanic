@@ -8,7 +8,7 @@ import type { Rating, ColorLabel, Flag } from '../../types/photo';
 
 export default function MetadataPanel() {
   const store = useAppStore();
-  const photo = store.focusedPhoto;
+  const photo = store.focusedPhoto();
   const selectedArr = Array.from(store.selectedIds);
   const isMulti = selectedArr.length > 1;
   const targets = isMulti ? selectedArr : photo ? [photo.id] : [];

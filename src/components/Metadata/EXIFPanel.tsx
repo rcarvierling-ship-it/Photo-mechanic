@@ -6,7 +6,7 @@ import {
 
 export default function EXIFPanel() {
   const store = useAppStore();
-  const photo = store.focusedPhoto;
+  const photo = store.focusedPhoto();
 
   if (!photo) {
     return (

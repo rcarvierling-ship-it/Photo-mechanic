@@ -21,7 +21,7 @@ export default function PhotoViewer() {
   const [showInfo, setShowInfo] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
 
-  const photo = store.focusedPhoto;
+  const photo = store.focusedPhoto();
   const filtered = store.getFilteredPhotos();
   const currentIdx = filtered.findIndex((p) => p.id === photo?.id);
   const hasPrev = currentIdx > 0;
