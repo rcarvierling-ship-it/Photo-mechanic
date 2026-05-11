@@ -3,6 +3,17 @@ import type {
   Photo, Folder, Rating, ColorLabel, Flag,
   ViewOptions, FilterOptions, StationeryPad, IngestSettings, IPTCData,
 } from '../types/photo';
+import { generateXMP, xmpPathForPhoto } from '../utils/xmpSidecar';
+
+function persistXMP(photos: Photo[], ids: string[]) {
+  if (typeof window === 'undefined' || !window.electron) return;
+  for (const id of ids) {
+    const photo = photos.find((p) => p.id === id);
+    if (photo && !photo.path.startsWith('/demo')) {
+      window.electron.writeFile(xmpPathForPhoto(photo.path), generateXMP(photo)).catch(() => {});
+    }
+  }
+}
 
 interface AppState {
   // Theme
@@ -322,15 +333,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  applyRating: (ids, rating) => get().updatePhotos(ids, { rating }),
-  applyLabel: (ids, label) => get().updatePhotos(ids, { colorLabel: label }),
-  applyFlag: (ids, flag) => get().updatePhotos(ids, { flag }),
-  applyIPTC: (ids, iptc) =>
+  applyRating: (ids, rating) => {
+    get().updatePhotos(ids, { rating });
+    persistXMP(get().photos, ids);
+  },
+  applyLabel: (ids, label) => {
+    get().updatePhotos(ids, { colorLabel: label });
+    persistXMP(get().photos, ids);
+  },
+  applyFlag: (ids, flag) => {
+    get().updatePhotos(ids, { flag });
+    persistXMP(get().photos, ids);
+  },
+  applyIPTC: (ids, iptc) => {
     set((s) => ({
       photos: s.photos.map((p) =>
         ids.includes(p.id) ? { ...p, iptc: { ...p.iptc, ...iptc } } : p
       ),
-    })),
+    }));
+    persistXMP(get().photos, ids);
+  },
   applyStationery: (ids, padId) => {
     const pad = get().stationeryPads.find((p) => p.id === padId);
     if (!pad) return;

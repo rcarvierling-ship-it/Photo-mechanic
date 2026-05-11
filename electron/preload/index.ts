@@ -30,12 +30,15 @@ export interface ElectronAPI {
   getStats(filePath: string): Promise<FileStats>;
   exists(filePath: string): Promise<boolean>;
   readFileBase64(filePath: string): Promise<string>;
+  readFileChunk(filePath: string, bytes: number): Promise<string>;
+  readTextFile(filePath: string): Promise<string | null>;
   createDir(dirPath: string): Promise<void>;
   copyFile(src: string, dest: string): Promise<void>;
   deleteFile(filePath: string): Promise<void>;
   moveToTrash(filePath: string): Promise<boolean>;
   rename(oldPath: string, newPath: string): Promise<void>;
   writeFile(filePath: string, data: string): Promise<void>;
+  ejectVolume(folderPath: string): Promise<boolean>;
 
   // Copy progress listener
   onCopyProgress(cb: (data: { src: string; dest: string; pct: number }) => void): () => void;
@@ -68,12 +71,15 @@ const api: ElectronAPI = {
   getStats: (p) => ipcRenderer.invoke('fs:getStats', p),
   exists: (p) => ipcRenderer.invoke('fs:exists', p),
   readFileBase64: (p) => ipcRenderer.invoke('fs:readFileBase64', p),
+  readFileChunk: (p, b) => ipcRenderer.invoke('fs:readFileChunk', p, b),
+  readTextFile: (p) => ipcRenderer.invoke('fs:readTextFile', p),
   createDir: (p) => ipcRenderer.invoke('fs:createDir', p),
   copyFile: (s, d) => ipcRenderer.invoke('fs:copyFile', s, d),
   deleteFile: (p) => ipcRenderer.invoke('fs:deleteFile', p),
   moveToTrash: (p) => ipcRenderer.invoke('fs:moveToTrash', p),
   rename: (o, n) => ipcRenderer.invoke('fs:rename', o, n),
   writeFile: (p, d) => ipcRenderer.invoke('fs:writeFile', p, d),
+  ejectVolume: (p) => ipcRenderer.invoke('fs:ejectVolume', p),
 
   onCopyProgress: (cb) => {
     const handler = (_e: any, data: any) => cb(data);

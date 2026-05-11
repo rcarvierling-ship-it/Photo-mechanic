@@ -5,7 +5,7 @@ import {
 import { join } from 'path';
 import { is } from '@electron-toolkit/utils';
 import * as fs from 'fs/promises';
-import { existsSync, createReadStream, statSync } from 'fs';
+import { existsSync, createReadStream, createWriteStream, statSync } from 'fs';
 import { extname, basename, dirname } from 'path';
 
 const SUPPORTED_IMAGE_EXTS = new Set([
@@ -230,38 +230,88 @@ ipcMain.handle('fs:copyFile', async (event, src: string, dest: string): Promise<
   const destDir = dirname(dest);
   await fs.mkdir(destDir, { recursive: true });
 
-  // Copy with progress reporting
   const srcStat = await fs.stat(src);
   const totalBytes = srcStat.size;
 
   if (totalBytes < 50 * 1024 * 1024) {
-    // Small files: simple copy
     await fs.copyFile(src, dest);
     event.sender.send('fs:copyProgress', { src, dest, pct: 100 });
     return;
   }
 
-  // Large files: chunked copy with progress
+  // Large files: true streaming (no in-memory buffering)
   return new Promise((resolve, reject) => {
     const readable = createReadStream(src, { highWaterMark: 1024 * 1024 });
+    const writable = createWriteStream(dest);
     let copied = 0;
-    const chunks: Buffer[] = [];
+
     readable.on('data', (chunk: Buffer) => {
-      chunks.push(chunk);
       copied += chunk.length;
-      const pct = Math.round((copied / totalBytes) * 100);
-      event.sender.send('fs:copyProgress', { src, dest, pct });
+      event.sender.send('fs:copyProgress', { src, dest, pct: Math.round((copied / totalBytes) * 100) });
     });
-    readable.on('end', async () => {
-      try {
-        await fs.writeFile(dest, Buffer.concat(chunks));
-        resolve();
-      } catch (err) {
-        reject(err);
-      }
+
+    readable.pipe(writable);
+
+    writable.on('finish', resolve);
+    writable.on('error', (err) => {
+      fs.unlink(dest).catch(() => {});
+      reject(err);
     });
-    readable.on('error', reject);
+    readable.on('error', (err) => {
+      writable.destroy();
+      fs.unlink(dest).catch(() => {});
+      reject(err);
+    });
   });
+});
+
+ipcMain.handle('fs:readFileChunk', async (_e, filePath: string, bytes: number): Promise<string> => {
+  const fd = await fs.open(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(bytes);
+    const { bytesRead } = await fd.read(buf, 0, bytes, 0);
+    const ext = extname(filePath).toLowerCase().replace('.', '');
+    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+      : ext === 'png' ? 'image/png'
+      : 'application/octet-stream';
+    return `data:${mime};base64,${buf.slice(0, bytesRead).toString('base64')}`;
+  } finally {
+    await fd.close();
+  }
+});
+
+ipcMain.handle('fs:readTextFile', async (_e, filePath: string): Promise<string | null> => {
+  try {
+    return await fs.readFile(filePath, 'utf-8');
+  } catch {
+    return null;
+  }
+});
+
+ipcMain.handle('fs:ejectVolume', async (_e, folderPath: string): Promise<boolean> => {
+  try {
+    const { exec } = await import('child_process');
+    if (process.platform === 'darwin') {
+      const parts = folderPath.replace(/\\/g, '/').split('/');
+      const volumePath = parts[1] === 'Volumes' ? `/Volumes/${parts[2]}` : null;
+      if (!volumePath) return false;
+      return new Promise((resolve) => {
+        exec(`diskutil eject "${volumePath}"`, (err) => resolve(!err));
+      });
+    } else if (process.platform === 'win32') {
+      const driveLetter = folderPath.match(/^([A-Za-z]:)/)?.[1];
+      if (!driveLetter) return false;
+      return new Promise((resolve) => {
+        exec(
+          `powershell -Command "(New-Object -comObject Shell.Application).Namespace(17).ParseName('${driveLetter}').InvokeVerb('Eject')"`,
+          (err) => resolve(!err),
+        );
+      });
+    }
+    return false;
+  } catch {
+    return false;
+  }
 });
 
 ipcMain.handle('fs:deleteFile', async (_e, filePath: string): Promise<void> => {

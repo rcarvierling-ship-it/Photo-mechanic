@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import type { Photo, Folder } from '../types/photo';
 import { generateThumbnail, isImageFile } from '../utils/thumbnailGenerator';
+import { parseXMP, xmpPathForPhoto } from '../utils/xmpSidecar';
 import exifr from 'exifr';
 
 const isElectron = typeof window !== 'undefined' && typeof window.electron !== 'undefined';
@@ -30,11 +31,14 @@ async function parseEXIF(fileOrPath: File | string): Promise<{ exif: ParsedEXIF;
   try {
     let raw: any;
     if (typeof fileOrPath === 'string' && isElectron) {
-      // In Electron, read the file as base64 then parse
-      const dataUrl = await window.electron.readFileBase64(fileOrPath);
-      const base64 = dataUrl.split(',')[1];
-      const buf = Buffer.from(base64, 'base64');
-      raw = await exifr.parse(buf, { tiff: true, exif: true, gps: true, iptc: true } as any);
+      // Read only the first 128 KB — EXIF/IPTC always lives at the start of the file.
+      // This avoids loading a 50 MB RAW just to get metadata.
+      const dataUrl = await window.electron.readFileChunk(fileOrPath, 131072);
+      const base64 = dataUrl.split(',')[1] ?? dataUrl;
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      raw = await exifr.parse(bytes.buffer, { tiff: true, exif: true, gps: true, iptc: true } as any);
     } else if (fileOrPath instanceof File) {
       raw = await exifr.parse(fileOrPath, { tiff: true, exif: true, gps: true, iptc: true } as any);
     }
@@ -76,6 +80,30 @@ async function parseEXIF(fileOrPath: File | string): Promise<{ exif: ParsedEXIF;
   }
 }
 
+// ─── Thumbnail from any URL (localfile:// or data URL) ───────────────────────
+
+async function generateThumbnailFromUrl(
+  src: string, maxSize: number
+): Promise<{ thumbnail: string; width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const { naturalWidth: w, naturalHeight: h } = img;
+      const scale = Math.min(maxSize / w, maxSize / h, 1);
+      const tw = Math.round(w * scale);
+      const th = Math.round(h * scale);
+      const canvas = document.createElement('canvas');
+      canvas.width = tw; canvas.height = th;
+      const ctx = canvas.getContext('2d')!;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, tw, th);
+      resolve({ thumbnail: canvas.toDataURL('image/jpeg', 0.85), width: w, height: h });
+    };
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
 // ─── Electron-native folder loading ──────────────────────────────────────────
 
 async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; folder: Folder }> {
@@ -93,16 +121,13 @@ async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; fol
           const { exif, iptc } = await parseEXIF(entry.path);
           const localUrl = window.electron.toLocalFileUrl(entry.path);
 
-          // Generate thumbnail via canvas for previewable formats
+          // Generate thumbnail using localfile:// URL — no IPC file transfer needed
           let thumbnail: string | undefined;
           let w: number | undefined, h: number | undefined;
-
-          const previewableExts = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']);
+          const previewableExts = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic', '.heif', '.avif']);
           if (previewableExts.has(entry.ext)) {
             try {
-              const dataUrl = await window.electron.readFileBase64(entry.path);
-              // Create a fake File-like object from data URL for generateThumbnail
-              const res = await generateThumbnailFromDataUrl(dataUrl, 256);
+              const res = await generateThumbnailFromUrl(localUrl, 256);
               thumbnail = res.thumbnail; w = res.width; h = res.height;
             } catch {}
           }
@@ -125,6 +150,17 @@ async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; fol
             flag: 'none',
             selected: false,
           };
+
+          // Load XMP sidecar if present — overrides embedded EXIF/IPTC
+          const xmpContent = await window.electron.readTextFile(xmpPathForPhoto(entry.path));
+          if (xmpContent) {
+            const xmp = parseXMP(xmpContent);
+            if (Object.keys(xmp.iptc).length) photo.iptc = { ...photo.iptc, ...xmp.iptc };
+            if (xmp.rating !== undefined) photo.rating = xmp.rating;
+            if (xmp.colorLabel) photo.colorLabel = xmp.colorLabel;
+            if (xmp.flag) photo.flag = xmp.flag;
+          }
+
           return photo;
         } catch {
           return null;
@@ -143,28 +179,6 @@ async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; fol
     photoCount: photos.length,
   };
   return { photos, folder };
-}
-
-async function generateThumbnailFromDataUrl(
-  dataUrl: string, maxSize: number
-): Promise<{ thumbnail: string; width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const { naturalWidth: w, naturalHeight: h } = img;
-      const scale = Math.min(maxSize / w, maxSize / h, 1);
-      const tw = Math.round(w * scale);
-      const th = Math.round(h * scale);
-      const canvas = document.createElement('canvas');
-      canvas.width = tw; canvas.height = th;
-      const ctx = canvas.getContext('2d')!;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, tw, th);
-      resolve({ thumbnail: canvas.toDataURL('image/jpeg', 0.85), width: w, height: h });
-    };
-    img.onerror = reject;
-    img.src = dataUrl;
-  });
 }
 
 // ─── Browser folder loading (fallback) ───────────────────────────────────────

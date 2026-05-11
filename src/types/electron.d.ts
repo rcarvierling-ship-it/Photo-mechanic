@@ -26,12 +26,15 @@ export interface ElectronAPI {
   getStats(filePath: string): Promise<FileStats>;
   exists(filePath: string): Promise<boolean>;
   readFileBase64(filePath: string): Promise<string>;
+  readFileChunk(filePath: string, bytes: number): Promise<string>;
+  readTextFile(filePath: string): Promise<string | null>;
   createDir(dirPath: string): Promise<void>;
   copyFile(src: string, dest: string): Promise<void>;
   deleteFile(filePath: string): Promise<void>;
   moveToTrash(filePath: string): Promise<boolean>;
   rename(oldPath: string, newPath: string): Promise<void>;
   writeFile(filePath: string, data: string): Promise<void>;
+  ejectVolume(folderPath: string): Promise<boolean>;
 
   onCopyProgress(cb: (data: { src: string; dest: string; pct: number }) => void): () => void;
   onMenu(channel: string, cb: (...args: any[]) => void): () => void;

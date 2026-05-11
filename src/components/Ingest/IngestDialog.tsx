@@ -40,6 +40,7 @@ export default function IngestDialog() {
   // Browser: directory handles
   const [sourceHandle, setSourceHandle] = useState<FileSystemDirectoryHandle | null>(null);
   const [destHandle, setDestHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  const [dest2Handle, setDest2Handle] = useState<FileSystemDirectoryHandle | null>(null);
 
   const [scanned, setScanned] = useState<IngestFile[]>([]);
   const [sections, setSections] = useState({ destination: true, rename: true, metadata: true, options: false });
@@ -84,6 +85,7 @@ export default function IngestDialog() {
     } else {
       try {
         const h = await (window as any).showDirectoryPicker({ mode: 'readwrite' });
+        setDest2Handle(h);
         store.setIngestSettings({ secondaryDest: h.name });
       } catch {}
     }
@@ -185,37 +187,43 @@ export default function IngestDialog() {
 
         if (isElectron && destPath) {
           const destFull = joinPath(destPath, folderRel, newName);
-          const destDir = joinPath(destPath, folderRel);
-          await window.electron.createDir(destDir);
+          await window.electron.createDir(joinPath(destPath, folderRel));
 
-          // Handle duplicates
           if (s.handleDuplicates === 'skip' && await window.electron.exists(destFull)) {
             store.setStatusMessage(`Skipped duplicate: ${newName}`);
           } else {
-            if (entry.sourcePath) {
-              await window.electron.copyFile(entry.sourcePath, destFull);
-            } else {
-              const buf = await file.arrayBuffer();
-              const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
-              const dataUrl = `data:application/octet-stream;base64,${b64}`;
-              // write via IPC – for browser files during electron mode (shouldn't happen but safe)
-              await window.electron.writeFile(destFull, dataUrl);
+            await window.electron.copyFile(entry.sourcePath, destFull);
+
+            // Verify transfer: compare file sizes
+            if (s.verifyTransfer) {
+              const destStat = await window.electron.getStats(destFull);
+              if (destStat.size !== entry.size) {
+                throw new Error(`Size mismatch: expected ${entry.size} bytes, got ${destStat.size}`);
+              }
             }
 
             // Backup destination
             if (dest2Path) {
               const backupFull = joinPath(dest2Path, folderRel, newName);
               await window.electron.createDir(joinPath(dest2Path, folderRel));
-              if (entry.sourcePath) await window.electron.copyFile(entry.sourcePath, backupFull);
+              await window.electron.copyFile(entry.sourcePath, backupFull);
             }
           }
         } else if (destHandle) {
-          // Browser path (same as before)
           const destDir = await getOrCreateSubDir(destHandle, folderRel);
           const destFile = await destDir.getFileHandle(newName, { create: true });
           const writable = await (destFile as any).createWritable();
           await writable.write(await file.arrayBuffer());
           await writable.close();
+
+          // Browser backup destination
+          if (dest2Handle) {
+            const backupDir = await getOrCreateSubDir(dest2Handle, folderRel);
+            const backupFile = await backupDir.getFileHandle(newName, { create: true });
+            const backupWritable = await (backupFile as any).createWritable();
+            await backupWritable.write(await file.arrayBuffer());
+            await backupWritable.close();
+          }
         }
 
         copied++;
@@ -270,11 +278,30 @@ export default function IngestDialog() {
       }
     }
 
+    // Delete originals after successful copy
+    if (isElectron && s.deletAfterCopy && errors.length === 0) {
+      store.setIngestProgress({
+        stage: 'copying', total: scanned.length, copied, verified: copied,
+        currentFile: 'Deleting originals…', bytesTotal: totalBytes, bytesCopied,
+        startTime: new Date(startTime), errors, speed: 0,
+      });
+      for (const entry of scanned) {
+        if (entry.sourcePath) {
+          await window.electron.deleteFile(entry.sourcePath).catch(() => {});
+        }
+      }
+    }
+
+    // Eject source volume
+    if (isElectron && s.ejectAfter && sourcePath) {
+      await window.electron.ejectVolume(sourcePath).catch(() => {});
+    }
+
     store.setIngestProgress({
       stage: 'done',
       total: scanned.length,
       copied,
-      verified: copied,
+      verified: s.verifyTransfer ? copied : 0,
       currentFile: '',
       bytesTotal: totalBytes,
       bytesCopied,
@@ -302,7 +329,7 @@ export default function IngestDialog() {
 
   const sourceLabel = isElectron ? (sourcePath || 'Click to select…') : (sourceHandle?.name || 'Click to select…');
   const destLabel   = isElectron ? (destPath   || 'Click to select…') : (destHandle?.name   || 'Click to select…');
-  const dest2Label  = isElectron ? (dest2Path  || 'Optional backup…') : 'Optional backup…';
+  const dest2Label  = isElectron ? (dest2Path  || 'Optional backup…') : (dest2Handle?.name || 'Optional backup…');
 
   return (
     <Modal
