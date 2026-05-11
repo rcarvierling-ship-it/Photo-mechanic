@@ -8,6 +8,12 @@ import * as fs from 'fs/promises';
 import { existsSync, createReadStream, createWriteStream, statSync } from 'fs';
 import { extname, basename, dirname } from 'path';
 
+// Must run before app.whenReady() — marks localfile:// as a standard secure
+// scheme so Chromium doesn't taint canvases that draw images from it.
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'localfile', privileges: { secure: true, standard: true, supportFetchAPI: true, corsEnabled: true } },
+]);
+
 const SUPPORTED_IMAGE_EXTS = new Set([
   '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.tif',
   '.heic', '.heif', '.avif', '.cr2', '.cr3', '.nef', '.arw', '.orf',
