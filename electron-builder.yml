@@ -1,0 +1,83 @@
+appId: com.photomechanicplus.app
+productName: Photo Mechanic Plus
+copyright: Copyright © 2024 Photo Mechanic Plus
+
+directories:
+  buildResources: resources
+  output: dist
+
+files:
+  - out/**/*
+  - resources/**/*
+  - "!**/{.DS_Store,.git,.gitkeep,.npmignore,.editorconfig}"
+  - "!**/node_modules/**"
+
+extraResources:
+  - from: resources/
+    to: resources/
+    filter:
+      - "**/*"
+
+# macOS
+mac:
+  category: public.app-category.photography
+  icon: resources/icon.icns
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+    - target: zip
+      arch:
+        - x64
+        - arm64
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: resources/entitlements.mac.plist
+  entitlementsInherit: resources/entitlements.mac.plist
+
+dmg:
+  title: Photo Mechanic Plus
+  background: resources/dmg-background.png
+  icon: resources/icon.icns
+  iconSize: 128
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
+
+# Windows
+win:
+  icon: resources/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - ia32
+    - target: portable
+      arch:
+        - x64
+  publisherName: Photo Mechanic Plus
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico
+  installerHeader: resources/installer-header.bmp
+  installerSidebar: resources/installer-sidebar.bmp
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Photo Mechanic Plus
+
+# Linux (optional)
+linux:
+  icon: resources/icon.png
+  category: Photography
+  target:
+    - AppImage
+    - deb

@@ -77,6 +77,7 @@ export interface Photo {
   id: string;
   filename: string;
   path: string;
+  localUrl?: string;
   size: number;
   dateModified: Date;
   dateCreated: Date;

@@ -13,9 +13,12 @@ export default function Toolbar() {
   const filtered = store.getFilteredPhotos();
 
   return (
-    <div className="flex items-center gap-1 px-2 py-1.5 bg-pm-surface border-b border-pm-border flex-shrink-0 select-none">
+    <div className="flex items-center gap-1 px-2 py-1.5 bg-pm-surface border-b border-pm-border flex-shrink-0 select-none" style={{ WebkitAppRegion: 'drag' } as React.CSSProperties}>
+      {/* macOS traffic lights spacer */}
+      <div className="w-16 flex-shrink-0 hidden mac:block" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties} />
+
       {/* Logo */}
-      <div className="flex items-center gap-2 pr-3 border-r border-pm-border mr-1">
+      <div className="flex items-center gap-2 pr-3 border-r border-pm-border mr-1" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
         <div className="w-7 h-7 bg-pm-accent rounded flex items-center justify-center flex-shrink-0">
           <LayoutGrid size={14} className="text-white" />
         </div>
