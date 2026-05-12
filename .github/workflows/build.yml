@@ -1,0 +1,93 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main, master, claude/photo-manager-app-MeIA6]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  # ── macOS (Intel x64 + Apple Silicon arm64) ────────────────────────────────
+  build-mac:
+    runs-on: macos-14  # M1 runner — electron-builder cross-compiles x64 too
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build & package macOS
+        env:
+          # Skip code signing — app will still run; macOS asks "open anyway" once
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run dist:mac
+
+      - name: Upload macOS DMG + ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-dist
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ── Windows (x64 NSIS installer + portable) ───────────────────────────────
+  build-win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build & package Windows
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run dist:win
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-dist
+          path: |
+            dist/*.exe
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ── GitHub Release (only on version tags like v1.0.0) ─────────────────────
+  release:
+    needs: [build-mac, build-win]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: '*-dist'
+          merge-multiple: true
+          path: release-files/
+
+      - name: List release files
+        run: ls -lh release-files/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/**
+          generate_release_notes: true
+          name: Photo Mechanic Plus ${{ github.ref_name }}
