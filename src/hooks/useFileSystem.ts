@@ -1,11 +1,8 @@
 import { useCallback } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import type { Photo, Folder } from '../types/photo';
-import { generateThumbnail, isImageFile } from '../utils/thumbnailGenerator';
 import { parseXMP, xmpPathForPhoto } from '../utils/xmpSidecar';
 import exifr from 'exifr';
-
-const isElectron = typeof window !== 'undefined' && typeof window.electron !== 'undefined';
 
 let photoIdCounter = 0;
 function nextId() {
@@ -27,21 +24,15 @@ interface ParsedIPTC {
   copyright?: string; jobIdentifier?: string; instructions?: string; title?: string;
 }
 
-async function parseEXIF(fileOrPath: File | string): Promise<{ exif: ParsedEXIF; iptc: ParsedIPTC }> {
+async function parseEXIF(filePath: string): Promise<{ exif: ParsedEXIF; iptc: ParsedIPTC }> {
   try {
-    let raw: any;
-    if (typeof fileOrPath === 'string' && isElectron) {
-      // Read only the first 128 KB — EXIF/IPTC always lives at the start of the file.
-      // This avoids loading a 50 MB RAW just to get metadata.
-      const dataUrl = await window.electron.readFileChunk(fileOrPath, 131072);
-      const base64 = dataUrl.split(',')[1] ?? dataUrl;
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      raw = await exifr.parse(bytes.buffer, { tiff: true, exif: true, gps: true, iptc: true } as any);
-    } else if (fileOrPath instanceof File) {
-      raw = await exifr.parse(fileOrPath, { tiff: true, exif: true, gps: true, iptc: true } as any);
-    }
+    // Read only the first 128 KB — EXIF/IPTC always lives at the start of the file.
+    const dataUrl = await window.electron.readFileChunk(filePath, 131072);
+    const base64 = dataUrl.split(',')[1] ?? dataUrl;
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const raw = await exifr.parse(bytes.buffer, { tiff: true, exif: true, gps: true, iptc: true } as any);
     if (!raw) return { exif: {}, iptc: {} };
 
     const exif: ParsedEXIF = {
@@ -60,7 +51,6 @@ async function parseEXIF(fileOrPath: File | string): Promise<{ exif: ParsedEXIF;
         : undefined,
       colorSpace: raw.ColorSpace, software: raw.Software,
     };
-
     const iptc: ParsedIPTC = {
       headline: raw.Headline,
       caption: raw['Caption-Abstract'] || raw.ImageDescription || raw.Description,
@@ -80,31 +70,32 @@ async function parseEXIF(fileOrPath: File | string): Promise<{ exif: ParsedEXIF;
   }
 }
 
-// ─── Thumbnail from any URL (localfile:// or data URL) ───────────────────────
+// ─── Thumbnail via localfile:// URL (no IPC file transfer needed) ─────────────
 
-async function generateThumbnailFromUrl(
-  src: string, maxSize: number
+const PREVIEWABLE = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic', '.heif', '.avif']);
+
+async function makeThumbnail(
+  localUrl: string, maxSize: number
 ): Promise<{ thumbnail: string; width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
       const { naturalWidth: w, naturalHeight: h } = img;
       const scale = Math.min(maxSize / w, maxSize / h, 1);
-      const tw = Math.round(w * scale);
-      const th = Math.round(h * scale);
       const canvas = document.createElement('canvas');
-      canvas.width = tw; canvas.height = th;
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
       const ctx = canvas.getContext('2d')!;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, tw, th);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       resolve({ thumbnail: canvas.toDataURL('image/jpeg', 0.85), width: w, height: h });
     };
     img.onerror = reject;
-    img.src = src;
+    img.src = localUrl;
   });
 }
 
-// ─── Electron-native folder loading ──────────────────────────────────────────
+// ─── Folder loading ───────────────────────────────────────────────────────────
 
 async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; folder: Folder }> {
   const entries = await window.electron.readDir(dirPath);
@@ -115,19 +106,19 @@ async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; fol
 
   for (let i = 0; i < imageEntries.length; i += CONCURRENCY) {
     const batch = imageEntries.slice(i, i + CONCURRENCY);
-    const batchResults = await Promise.all(
+    const results = await Promise.all(
       batch.map(async (entry) => {
         try {
-          const { exif, iptc } = await parseEXIF(entry.path);
-          const localUrl = window.electron.toLocalFileUrl(entry.path);
+          const [{ exif, iptc }, localUrl] = await Promise.all([
+            parseEXIF(entry.path),
+            Promise.resolve(window.electron.toLocalFileUrl(entry.path)),
+          ]);
 
-          // Generate thumbnail using localfile:// URL — no IPC file transfer needed
           let thumbnail: string | undefined;
           let w: number | undefined, h: number | undefined;
-          const previewableExts = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic', '.heif', '.avif']);
-          if (previewableExts.has(entry.ext)) {
+          if (PREVIEWABLE.has(entry.ext)) {
             try {
-              const res = await generateThumbnailFromUrl(localUrl, 256);
+              const res = await makeThumbnail(localUrl, 256);
               thumbnail = res.thumbnail; w = res.width; h = res.height;
             } catch {}
           }
@@ -151,7 +142,7 @@ async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; fol
             selected: false,
           };
 
-          // Load XMP sidecar if present — overrides embedded EXIF/IPTC
+          // Merge XMP sidecar if present
           const xmpContent = await window.electron.readTextFile(xmpPathForPhoto(entry.path));
           if (xmpContent) {
             const xmp = parseXMP(xmpContent);
@@ -167,63 +158,14 @@ async function loadFolderNative(dirPath: string): Promise<{ photos: Photo[]; fol
         }
       }),
     );
-    batchResults.forEach((p) => { if (p) photos.push(p); });
+    results.forEach((p) => { if (p) photos.push(p); });
   }
 
   photos.sort((a, b) => a.filename.localeCompare(b.filename));
   const folderName = dirPath.split(/[\\/]/).pop() || dirPath;
-  const folder: Folder = {
-    id: `folder-${Date.now()}`,
-    name: folderName,
-    path: dirPath,
-    photoCount: photos.length,
-  };
-  return { photos, folder };
-}
-
-// ─── Browser folder loading (fallback) ───────────────────────────────────────
-
-async function loadFolderBrowser(): Promise<{ photos: Photo[]; folder: Folder } | null> {
-  if (!('showDirectoryPicker' in window)) {
-    alert('Your browser does not support the File System Access API. Please use Chrome or Edge.');
-    return null;
-  }
-  const dirHandle = await (window as any).showDirectoryPicker({ mode: 'read' });
-  const photos: Photo[] = [];
-  const promises: Promise<void>[] = [];
-
-  for await (const [name, handle] of dirHandle.entries()) {
-    if (handle.kind !== 'file' || !isImageFile(name)) continue;
-    const p = (async () => {
-      try {
-        const file = await handle.getFile();
-        const { exif, iptc } = await parseEXIF(file);
-        let thumbnail: string | undefined;
-        let width: number | undefined, height: number | undefined;
-        const ext = name.split('.').pop()?.toLowerCase() || '';
-        if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(ext)) {
-          try {
-            const res = await generateThumbnail(file, 256);
-            thumbnail = res.thumbnail; width = res.width; height = res.height;
-          } catch {}
-        }
-        photos.push({
-          id: nextId(), filename: name, path: `${dirHandle.name}/${name}`,
-          size: file.size, dateModified: new Date(file.lastModified),
-          dateCreated: exif.dateTimeOriginal || new Date(file.lastModified),
-          thumbnail, width: width || exif.width, height: height || exif.height,
-          exif, iptc, rating: 0, colorLabel: 'none', flag: 'none', selected: false,
-          fileHandle: handle as FileSystemFileHandle,
-        });
-      } catch {}
-    })();
-    promises.push(p);
-  }
-  await Promise.all(promises);
-  photos.sort((a, b) => a.filename.localeCompare(b.filename));
   return {
     photos,
-    folder: { id: `folder-${Date.now()}`, name: dirHandle.name, path: dirHandle.name, photoCount: photos.length, handle: dirHandle },
+    folder: { id: `folder-${Date.now()}`, name: folderName, path: dirPath, photoCount: photos.length },
   };
 }
 
@@ -235,34 +177,19 @@ export function useFileSystem() {
   const openFolder = useCallback(async () => {
     store.setStatusMessage('Opening folder…');
     try {
-      if (isElectron) {
-        const dirPath = await window.electron.openFolderDialog();
-        if (!dirPath) { store.setStatusMessage('Ready'); return; }
-        store.setStatusMessage(`Scanning ${dirPath}…`);
-        const { photos, folder } = await loadFolderNative(dirPath);
-        store.setFolders([folder]);
-        store.setCurrentFolder(folder);
-        store.setPhotos(photos);
-        store.deselectAll();
-        store.setActivePhotoId(photos[0]?.id ?? null);
-        store.setStatusMessage(`Loaded ${photos.length} photos from ${folder.name}`);
-      } else {
-        const result = await loadFolderBrowser();
-        if (!result) { store.setStatusMessage('Ready'); return; }
-        const { photos, folder } = result;
-        store.setFolders([folder]);
-        store.setCurrentFolder(folder);
-        store.setPhotos(photos);
-        store.deselectAll();
-        store.setActivePhotoId(photos[0]?.id ?? null);
-        store.setStatusMessage(`Loaded ${photos.length} photos from ${folder.name}`);
-      }
+      const dirPath = await window.electron.openFolderDialog();
+      if (!dirPath) { store.setStatusMessage('Ready'); return; }
+      store.setStatusMessage(`Scanning ${dirPath}…`);
+      const { photos, folder } = await loadFolderNative(dirPath);
+      store.setFolders([folder]);
+      store.setCurrentFolder(folder);
+      store.setPhotos(photos);
+      store.deselectAll();
+      store.setActivePhotoId(photos[0]?.id ?? null);
+      store.setStatusMessage(`Loaded ${photos.length} photos from ${folder.name}`);
     } catch (err: any) {
-      if (err.name !== 'AbortError') {
-        store.setStatusMessage(`Error: ${err.message}`);
-      } else {
-        store.setStatusMessage('Ready');
-      }
+      if (err.name !== 'AbortError') store.setStatusMessage(`Error: ${err.message}`);
+      else store.setStatusMessage('Ready');
     }
   }, [store]);
 
@@ -304,17 +231,11 @@ export function useFileSystem() {
   const getFullResUrl = useCallback(async (photo: Photo): Promise<string> => {
     if (photo.localUrl) return photo.localUrl;
     if (photo.fullResUrl) return photo.fullResUrl;
-    if (isElectron && photo.path && !photo.path.startsWith('/demo')) {
-      return window.electron.toLocalFileUrl(photo.path);
-    }
-    if (photo.fileHandle) {
-      const file = await photo.fileHandle.getFile();
-      return URL.createObjectURL(file);
-    }
+    if (!photo.path.startsWith('/demo')) return window.electron.toLocalFileUrl(photo.path);
     return photo.thumbnail || '';
   }, []);
 
-  return { openFolder, loadDemoPhotos, getFullResUrl, isElectron };
+  return { openFolder, loadDemoPhotos, getFullResUrl };
 }
 
 // ─── Demo data ────────────────────────────────────────────────────────────────

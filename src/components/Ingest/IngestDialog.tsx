@@ -7,152 +7,95 @@ import { useAppStore } from '../../store/useAppStore';
 import Modal from '../Common/Modal';
 import Button from '../Common/Button';
 import { previewTemplate, applyCodeReplacements } from '../../utils/codeReplacements';
-import { isImageFile, isVideoFile, generateThumbnail } from '../../utils/thumbnailGenerator';
 import IngestProgress from './IngestProgress';
 import type { Photo } from '../../types/photo';
 import exifr from 'exifr';
 import { join as joinPath } from './pathUtils';
 
-const isElectron = typeof window !== 'undefined' && typeof window.electron !== 'undefined';
-
 type IngestStage = 'settings' | 'preview' | 'running' | 'done';
 
-// Represents a file to be ingested — works in both Electron and browser
 interface IngestFile {
   name: string;
   size: number;
   lastModified: number;
-  sourcePath: string; // full path (Electron) or blank (browser)
-  fileHandle?: FileSystemFileHandle; // browser
-  getFile: () => Promise<File>;
+  sourcePath: string;
+}
+
+async function makeThumbnailFromUrl(
+  localUrl: string,
+  maxSize = 256,
+): Promise<{ thumbnail: string; width: number; height: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const { naturalWidth: w, naturalHeight: h } = img;
+      const scale = Math.min(maxSize / w, maxSize / h, 1);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+      canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+      try {
+        resolve({ thumbnail: canvas.toDataURL('image/jpeg', 0.85), width: w, height: h });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = localUrl;
+  });
 }
 
 export default function IngestDialog() {
   const store = useAppStore();
   const s = store.ingestSettings;
   const [stage, setStage] = useState<IngestStage>('settings');
-
-  // Electron: just track paths
   const [sourcePath, setSourcePath] = useState<string>('');
   const [destPath, setDestPath] = useState<string>('');
   const [dest2Path, setDest2Path] = useState<string>('');
-
-  // Browser: directory handles
-  const [sourceHandle, setSourceHandle] = useState<FileSystemDirectoryHandle | null>(null);
-  const [destHandle, setDestHandle] = useState<FileSystemDirectoryHandle | null>(null);
-  const [dest2Handle, setDest2Handle] = useState<FileSystemDirectoryHandle | null>(null);
-
   const [scanned, setScanned] = useState<IngestFile[]>([]);
   const [sections, setSections] = useState({ destination: true, rename: true, metadata: true, options: false });
 
   const renamePreview = previewTemplate(s.renameTemplate);
   const folderPreview = previewTemplate(s.folderTemplate);
 
-  const hasSource = isElectron ? !!sourcePath : !!sourceHandle;
-  const hasDest   = isElectron ? !!destPath   : !!destHandle;
-
-  // ── Folder pickers ──────────────────────────────────────────────────────────
   const pickSource = async () => {
-    if (isElectron) {
-      const p = await window.electron.openFolderForIngest();
-      if (p) { setSourcePath(p); store.setIngestSettings({ sourcePaths: [p] }); }
-    } else {
-      try {
-        const h = await (window as any).showDirectoryPicker({ mode: 'read' });
-        setSourceHandle(h);
-        store.setIngestSettings({ sourcePaths: [h.name] });
-      } catch {}
-    }
+    const p = await window.electron.openFolderForIngest();
+    if (p) { setSourcePath(p); store.setIngestSettings({ sourcePaths: [p] }); }
   };
 
   const pickDest = async () => {
-    if (isElectron) {
-      const p = await window.electron.openFolderForDest('Select Primary Destination');
-      if (p) { setDestPath(p); store.setIngestSettings({ primaryDest: p }); }
-    } else {
-      try {
-        const h = await (window as any).showDirectoryPicker({ mode: 'readwrite' });
-        setDestHandle(h);
-        store.setIngestSettings({ primaryDest: h.name });
-      } catch {}
-    }
+    const p = await window.electron.openFolderForDest('Select Primary Destination');
+    if (p) { setDestPath(p); store.setIngestSettings({ primaryDest: p }); }
   };
 
   const pickDest2 = async () => {
-    if (isElectron) {
-      const p = await window.electron.openFolderForDest('Select Backup Destination');
-      if (p) { setDest2Path(p); store.setIngestSettings({ secondaryDest: p }); }
-    } else {
-      try {
-        const h = await (window as any).showDirectoryPicker({ mode: 'readwrite' });
-        setDest2Handle(h);
-        store.setIngestSettings({ secondaryDest: h.name });
-      } catch {}
-    }
+    const p = await window.electron.openFolderForDest('Select Backup Destination');
+    if (p) { setDest2Path(p); store.setIngestSettings({ secondaryDest: p }); }
   };
 
-  // ── Scan source ─────────────────────────────────────────────────────────────
   const scanSource = async () => {
+    if (!sourcePath) return;
     const files: IngestFile[] = [];
-
-    if (isElectron && sourcePath) {
-      const entries = await window.electron.readDir(sourcePath);
-      for (const entry of entries) {
-        if (entry.isDirectory) continue;
-        if (!entry.isImage && !(s.includeVideos && entry.isVideo)) continue;
-        if (!s.fileTypes.some((ext) => entry.name.toLowerCase().endsWith(`.${ext}`))) continue;
-        const path = entry.path;
-        files.push({
-          name: entry.name,
-          size: entry.size,
-          lastModified: entry.mtime,
-          sourcePath: path,
-          getFile: async () => {
-            const dataUrl = await window.electron.readFileBase64(path);
-            const base64 = dataUrl.split(',')[1] ?? dataUrl;
-            const binary = atob(base64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-            return new File([bytes], entry.name, { lastModified: entry.mtime });
-          },
-        });
-      }
-    } else if (sourceHandle) {
-      for await (const [name, handle] of (sourceHandle as any).entries()) {
-        if (handle.kind !== 'file') continue;
-        if (!isImageFile(name) && !(s.includeVideos && isVideoFile(name))) continue;
-        if (!s.fileTypes.some((ext) => name.toLowerCase().endsWith(`.${ext}`))) continue;
-        const fh = handle as FileSystemFileHandle;
-        const file = await fh.getFile();
-        files.push({
-          name, size: file.size, lastModified: file.lastModified, sourcePath: '',
-          fileHandle: fh,
-          getFile: () => fh.getFile(),
-        });
-      }
+    const entries = await window.electron.readDir(sourcePath);
+    for (const entry of entries) {
+      if (entry.isDirectory) continue;
+      if (!entry.isImage && !(s.includeVideos && entry.isVideo)) continue;
+      if (!s.fileTypes.some((ext) => entry.name.toLowerCase().endsWith(`.${ext}`))) continue;
+      files.push({ name: entry.name, size: entry.size, lastModified: entry.mtime, sourcePath: entry.path });
     }
-
     setScanned(files);
     setStage('preview');
   };
 
-  // ── Run ingest ──────────────────────────────────────────────────────────────
   const startIngest = async () => {
-    if ((!destPath && !destHandle) || scanned.length === 0) return;
+    if (!destPath || scanned.length === 0) return;
     setStage('running');
 
     const totalBytes = scanned.reduce((a, f) => a + f.size, 0);
     store.setIngestProgress({
-      stage: 'copying',
-      total: scanned.length,
-      copied: 0,
-      verified: 0,
-      currentFile: '',
-      bytesTotal: totalBytes,
-      bytesCopied: 0,
-      startTime: new Date(),
-      errors: [],
-      speed: 0,
+      stage: 'copying', total: scanned.length, copied: 0, verified: 0,
+      currentFile: '', bytesTotal: totalBytes, bytesCopied: 0,
+      startTime: new Date(), errors: [], speed: 0,
     });
 
     let copied = 0;
@@ -165,14 +108,29 @@ export default function IngestDialog() {
       const entry = scanned[i];
       try {
         const seq = i + 1;
-        const file = await entry.getFile();
-        const exifData = await exifr.parse(file, { tiff: true, exif: true } as any).catch(() => ({})) as any;
-        const date = exifData?.DateTimeOriginal ? new Date(exifData.DateTimeOriginal) : new Date(entry.lastModified);
+
+        let exifData: any = {};
+        try {
+          const dataUrl = await window.electron.readFileChunk(entry.sourcePath, 131072);
+          const base64 = dataUrl.split(',')[1] ?? dataUrl;
+          const binary = atob(base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let j = 0; j < binary.length; j++) bytes[j] = binary.charCodeAt(j);
+          exifData = await exifr.parse(bytes.buffer, { tiff: true, exif: true } as any) ?? {};
+        } catch {}
+
+        const date = exifData.DateTimeOriginal
+          ? new Date(exifData.DateTimeOriginal)
+          : new Date(entry.lastModified);
 
         const ctx = {
           photo: {
             filename: entry.name,
-            exif: { make: exifData?.Make, model: exifData?.Model, lens: exifData?.LensModel, focalLength: exifData?.FocalLength, aperture: exifData?.FNumber, iso: exifData?.ISO, dateTimeOriginal: date },
+            exif: {
+              make: exifData.Make, model: exifData.Model, lens: exifData.LensModel,
+              focalLength: exifData.FocalLength, aperture: exifData.FNumber,
+              iso: exifData.ISO, dateTimeOriginal: date,
+            },
             iptc: {},
             rating: 0 as const,
             colorLabel: 'none' as const,
@@ -184,45 +142,26 @@ export default function IngestDialog() {
         const ext = entry.name.split('.').pop() || '';
         const newName = applyCodeReplacements(s.renameTemplate, ctx) + '.' + ext;
         const folderRel = applyCodeReplacements(s.folderTemplate, ctx);
+        const destFull = joinPath(destPath, folderRel, newName);
 
-        if (isElectron && destPath) {
-          const destFull = joinPath(destPath, folderRel, newName);
-          await window.electron.createDir(joinPath(destPath, folderRel));
+        await window.electron.createDir(joinPath(destPath, folderRel));
 
-          if (s.handleDuplicates === 'skip' && await window.electron.exists(destFull)) {
-            store.setStatusMessage(`Skipped duplicate: ${newName}`);
-          } else {
-            await window.electron.copyFile(entry.sourcePath, destFull);
+        if (s.handleDuplicates === 'skip' && await window.electron.exists(destFull)) {
+          store.setStatusMessage(`Skipped duplicate: ${newName}`);
+        } else {
+          await window.electron.copyFile(entry.sourcePath, destFull);
 
-            // Verify transfer: compare file sizes
-            if (s.verifyTransfer) {
-              const destStat = await window.electron.getStats(destFull);
-              if (destStat.size !== entry.size) {
-                throw new Error(`Size mismatch: expected ${entry.size} bytes, got ${destStat.size}`);
-              }
-            }
-
-            // Backup destination
-            if (dest2Path) {
-              const backupFull = joinPath(dest2Path, folderRel, newName);
-              await window.electron.createDir(joinPath(dest2Path, folderRel));
-              await window.electron.copyFile(entry.sourcePath, backupFull);
+          if (s.verifyTransfer) {
+            const destStat = await window.electron.getStats(destFull);
+            if (destStat.size !== entry.size) {
+              throw new Error(`Size mismatch: expected ${entry.size} bytes, got ${destStat.size}`);
             }
           }
-        } else if (destHandle) {
-          const destDir = await getOrCreateSubDir(destHandle, folderRel);
-          const destFile = await destDir.getFileHandle(newName, { create: true });
-          const writable = await (destFile as any).createWritable();
-          await writable.write(await file.arrayBuffer());
-          await writable.close();
 
-          // Browser backup destination
-          if (dest2Handle) {
-            const backupDir = await getOrCreateSubDir(dest2Handle, folderRel);
-            const backupFile = await backupDir.getFileHandle(newName, { create: true });
-            const backupWritable = await (backupFile as any).createWritable();
-            await backupWritable.write(await file.arrayBuffer());
-            await backupWritable.close();
+          if (dest2Path) {
+            const backupFull = joinPath(dest2Path, folderRel, newName);
+            await window.electron.createDir(joinPath(dest2Path, folderRel));
+            await window.electron.copyFile(entry.sourcePath, backupFull);
           }
         }
 
@@ -232,39 +171,35 @@ export default function IngestDialog() {
         const speed = elapsed > 0 ? bytesCopied / elapsed : 0;
 
         store.setIngestProgress({
-          stage: 'copying',
-          total: scanned.length,
-          copied,
-          verified: 0,
-          currentFile: entry.name,
-          bytesTotal: totalBytes,
-          bytesCopied,
-          startTime: new Date(startTime),
-          errors,
-          speed,
+          stage: 'copying', total: scanned.length, copied, verified: 0,
+          currentFile: entry.name, bytesTotal: totalBytes, bytesCopied,
+          startTime: new Date(startTime), errors, speed,
         });
 
-        // Build photo object
+        const localUrl = window.electron.toLocalFileUrl(destFull);
         let thumbnail: string | undefined;
         let w: number | undefined, h: number | undefined;
         try {
-          const res = await generateThumbnail(file, 256);
-          thumbnail = res.thumbnail; w = res.width; h = res.height;
+          const res = await makeThumbnailFromUrl(localUrl, 256);
+          if (res) { thumbnail = res.thumbnail; w = res.width; h = res.height; }
         } catch {}
 
-        const destFull = isElectron && destPath ? joinPath(destPath, folderRel, newName) : `${folderRel}/${newName}`;
         newPhotos.push({
           id: `ingest-${i}-${Date.now()}`,
           filename: newName,
           path: destFull,
-          localUrl: isElectron && destPath ? window.electron.toLocalFileUrl(destFull) : undefined,
+          localUrl,
           size: entry.size,
           dateModified: new Date(entry.lastModified),
           dateCreated: date,
           thumbnail,
-          width: w || exifData?.ExifImageWidth,
-          height: h || exifData?.ExifImageHeight,
-          exif: { make: exifData?.Make, model: exifData?.Model, lens: exifData?.LensModel, focalLength: exifData?.FocalLength, aperture: exifData?.FNumber, iso: exifData?.ISO, dateTimeOriginal: date, width: w, height: h },
+          width: w ?? exifData.ExifImageWidth,
+          height: h ?? exifData.ExifImageHeight,
+          exif: {
+            make: exifData.Make, model: exifData.Model, lens: exifData.LensModel,
+            focalLength: exifData.FocalLength, aperture: exifData.FNumber,
+            iso: exifData.ISO, dateTimeOriginal: date, width: w, height: h,
+          },
           iptc: s.applyStationery && s.stationeryId
             ? { ...(store.stationeryPads.find((p) => p.id === s.stationeryId)?.iptc || {}) }
             : {},
@@ -278,45 +213,31 @@ export default function IngestDialog() {
       }
     }
 
-    // Delete originals after successful copy
-    if (isElectron && s.deletAfterCopy && errors.length === 0) {
+    if (s.deletAfterCopy && errors.length === 0) {
       store.setIngestProgress({
         stage: 'copying', total: scanned.length, copied, verified: copied,
         currentFile: 'Deleting originals…', bytesTotal: totalBytes, bytesCopied,
         startTime: new Date(startTime), errors, speed: 0,
       });
       for (const entry of scanned) {
-        if (entry.sourcePath) {
-          await window.electron.deleteFile(entry.sourcePath).catch(() => {});
-        }
+        await window.electron.deleteFile(entry.sourcePath).catch(() => {});
       }
     }
 
-    // Eject source volume
-    if (isElectron && s.ejectAfter && sourcePath) {
+    if (s.ejectAfter && sourcePath) {
       await window.electron.ejectVolume(sourcePath).catch(() => {});
     }
 
     store.setIngestProgress({
-      stage: 'done',
-      total: scanned.length,
-      copied,
-      verified: s.verifyTransfer ? copied : 0,
-      currentFile: '',
-      bytesTotal: totalBytes,
-      bytesCopied,
-      startTime: new Date(startTime),
-      errors,
-      speed: 0,
+      stage: 'done', total: scanned.length, copied,
+      verified: s.verifyTransfer ? copied : 0, currentFile: '',
+      bytesTotal: totalBytes, bytesCopied,
+      startTime: new Date(startTime), errors, speed: 0,
     });
 
     store.addPhotos(newPhotos);
     store.setStatusMessage(`Ingest complete: ${copied} photos copied`);
-
-    if (isElectron) {
-      window.electron.notify('Ingest Complete', `${copied} photos copied successfully`);
-    }
-
+    window.electron.notify('Ingest Complete', `${copied} photos copied successfully`);
     setStage('done');
   };
 
@@ -326,10 +247,6 @@ export default function IngestDialog() {
     setStage('settings');
     setScanned([]);
   };
-
-  const sourceLabel = isElectron ? (sourcePath || 'Click to select…') : (sourceHandle?.name || 'Click to select…');
-  const destLabel   = isElectron ? (destPath   || 'Click to select…') : (destHandle?.name   || 'Click to select…');
-  const dest2Label  = isElectron ? (dest2Path  || 'Optional backup…') : (dest2Handle?.name || 'Optional backup…');
 
   return (
     <Modal
@@ -341,7 +258,7 @@ export default function IngestDialog() {
         stage === 'settings' ? (
           <>
             <Button variant="secondary" onClick={close}>Cancel</Button>
-            <Button variant="primary" onClick={scanSource} disabled={!hasSource}>
+            <Button variant="primary" onClick={scanSource} disabled={!sourcePath}>
               <Eye size={13} /> Scan &amp; Preview
             </Button>
           </>
@@ -349,7 +266,7 @@ export default function IngestDialog() {
           <>
             <Button variant="secondary" onClick={() => setStage('settings')}>Back</Button>
             <span className="text-xs text-pm-muted">{scanned.length} files ready</span>
-            <Button variant="primary" onClick={startIngest} disabled={!hasDest}>
+            <Button variant="primary" onClick={startIngest} disabled={!destPath}>
               <Play size={13} /> Start Ingest
             </Button>
           </>
@@ -359,16 +276,14 @@ export default function IngestDialog() {
       }
     >
       <div className="flex h-[560px]">
-        {/* Left: settings */}
         <div className="w-72 flex-shrink-0 border-r border-pm-border overflow-y-auto p-3 space-y-3">
-          {/* Source */}
           <IngestSection title="Source" icon={HardDrive}>
             <div className="space-y-2">
               <div>
                 <label className="text-2xs text-pm-muted block mb-0.5">Source Folder / Memory Card</label>
                 <button onClick={pickSource} className="w-full flex items-center gap-2 px-2 py-1.5 bg-pm-bg border border-pm-border rounded text-xs text-left hover:border-pm-accent transition-colors">
                   <FolderOpen size={13} className="text-pm-muted flex-shrink-0" />
-                  <span className={hasSource ? 'text-pm-text' : 'text-pm-subtle'}>{sourceLabel}</span>
+                  <span className={sourcePath ? 'text-pm-text' : 'text-pm-subtle'}>{sourcePath || 'Click to select…'}</span>
                 </button>
               </div>
               <div>
@@ -376,10 +291,15 @@ export default function IngestDialog() {
                 <div className="flex flex-wrap gap-1">
                   {['jpg', 'cr3', 'cr2', 'nef', 'arw', 'dng', 'raf', 'png', 'tiff'].map((ext) => (
                     <label key={ext} className="flex items-center gap-0.5 text-2xs cursor-pointer">
-                      <input type="checkbox" checked={s.fileTypes.includes(ext)} onChange={(e) => {
-                        const next = e.target.checked ? [...s.fileTypes, ext] : s.fileTypes.filter((t) => t !== ext);
-                        store.setIngestSettings({ fileTypes: next });
-                      }} className="accent-pm-accent" />
+                      <input
+                        type="checkbox"
+                        checked={s.fileTypes.includes(ext)}
+                        onChange={(e) => {
+                          const next = e.target.checked ? [...s.fileTypes, ext] : s.fileTypes.filter((t) => t !== ext);
+                          store.setIngestSettings({ fileTypes: next });
+                        }}
+                        className="accent-pm-accent"
+                      />
                       <span className="text-pm-text uppercase">{ext}</span>
                     </label>
                   ))}
@@ -392,21 +312,20 @@ export default function IngestDialog() {
             </div>
           </IngestSection>
 
-          {/* Destination */}
           <IngestSection title="Destination" icon={Copy} open={sections.destination} onToggle={() => setSections((s) => ({ ...s, destination: !s.destination }))}>
             <div className="space-y-2">
               <div>
                 <label className="text-2xs text-pm-muted block mb-0.5">Primary Destination</label>
                 <button onClick={pickDest} className="w-full flex items-center gap-2 px-2 py-1.5 bg-pm-bg border border-pm-border rounded text-xs text-left hover:border-pm-accent transition-colors">
                   <FolderOpen size={13} className="text-pm-muted flex-shrink-0" />
-                  <span className={hasDest ? 'text-pm-text truncate' : 'text-pm-subtle'}>{destLabel}</span>
+                  <span className={destPath ? 'text-pm-text truncate' : 'text-pm-subtle'}>{destPath || 'Click to select…'}</span>
                 </button>
               </div>
               <div>
                 <label className="text-2xs text-pm-muted block mb-0.5">Backup Destination (optional)</label>
                 <button onClick={pickDest2} className="w-full flex items-center gap-2 px-2 py-1.5 bg-pm-bg border border-pm-border rounded text-xs text-left hover:border-pm-accent transition-colors">
                   <FolderOpen size={13} className="text-pm-muted flex-shrink-0" />
-                  <span className={dest2Label !== 'Optional backup…' ? 'text-pm-text truncate' : 'text-pm-subtle'}>{dest2Label}</span>
+                  <span className={dest2Path ? 'text-pm-text truncate' : 'text-pm-subtle'}>{dest2Path || 'Optional backup…'}</span>
                 </button>
               </div>
               <div>
@@ -417,7 +336,6 @@ export default function IngestDialog() {
             </div>
           </IngestSection>
 
-          {/* Rename */}
           <IngestSection title="Rename Files" icon={RefreshCw} open={sections.rename} onToggle={() => setSections((s) => ({ ...s, rename: !s.rename }))}>
             <div className="space-y-2">
               <div>
@@ -437,7 +355,6 @@ export default function IngestDialog() {
             </div>
           </IngestSection>
 
-          {/* Metadata */}
           <IngestSection title="Metadata" icon={Settings} open={sections.metadata} onToggle={() => setSections((s) => ({ ...s, metadata: !s.metadata }))}>
             <div className="space-y-2">
               <label className="flex items-center gap-2 text-xs cursor-pointer">
@@ -453,7 +370,6 @@ export default function IngestDialog() {
             </div>
           </IngestSection>
 
-          {/* Options */}
           <IngestSection title="Options" icon={Shield} open={sections.options} onToggle={() => setSections((s) => ({ ...s, options: !s.options }))}>
             <div className="space-y-2">
               <Checkbox label="Verify transfer" checked={s.verifyTransfer} onChange={(v) => store.setIngestSettings({ verifyTransfer: v })} />
@@ -463,13 +379,12 @@ export default function IngestDialog() {
           </IngestSection>
         </div>
 
-        {/* Right: preview / progress */}
         <div className="flex-1 overflow-hidden flex flex-col">
           {stage === 'settings' && (
             <div className="flex-1 flex items-center justify-center flex-col gap-3 text-pm-subtle">
               <HardDrive size={40} />
               <p className="text-sm">Configure settings then click Scan &amp; Preview</p>
-              {!hasSource && <p className="text-xs text-red-400">← Select a source folder first</p>}
+              {!sourcePath && <p className="text-xs text-red-400">← Select a source folder first</p>}
             </div>
           )}
           {stage === 'preview' && <IngestPreview files={scanned} />}
@@ -554,14 +469,9 @@ function IngestPreview({ files }: { files: IngestFile[] }) {
           })}
         </tbody>
       </table>
-      {files.length > previewCount && <p className="text-center text-pm-subtle text-xs mt-2">…and {files.length - previewCount} more</p>}
+      {files.length > previewCount && (
+        <p className="text-center text-pm-subtle text-xs mt-2">…and {files.length - previewCount} more</p>
+      )}
     </div>
   );
-}
-
-async function getOrCreateSubDir(root: FileSystemDirectoryHandle, path: string): Promise<FileSystemDirectoryHandle> {
-  const parts = path.split('/').filter(Boolean);
-  let dir = root;
-  for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true });
-  return dir;
 }
